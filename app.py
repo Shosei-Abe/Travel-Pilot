@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 import streamlit as st
 from PIL import Image
 
+import jobs
+import voice
 from agent import edit_plan, maps_url, plan_trip, to_mymaps_csv, verify_plan
 from editing import CATEGORIES, apply_day_edits, day_rows, end_time
 from geo import geocode_plan
@@ -243,6 +245,51 @@ def day_editor(result: dict, day_index: int, day: dict, budget_limit: float) -> 
                     st.rerun()
 
 
+def _job_status(job: dict) -> None:
+    r = job.get("result") or {}
+    if job["status"] == "queued":
+        st.info("Waiting for your Mac to pick this up…")
+    elif job["status"] == "running":
+        st.info("Your Mac is building the map in Google My Maps…")
+    elif job["status"] == "done":
+        st.success(f"Saved {r.get('placed', '?')}/{r.get('rows', '?')} places. [Open the map]({r.get('map_url')}) · "
+                   "in the Google Maps app: Saved → Maps.")
+        if r.get("missing"):
+            st.warning("Not placed, add these by hand: " + ", ".join(r["missing"]))
+    else:
+        st.error(r.get("message", "Failed on the Mac."))
+
+
+def send_via_mac(plan: dict, destination: str) -> None:
+    """Phone-friendly: queue the trip in Supabase; the worker on your Mac builds the My Map."""
+    st.markdown('<h4 class="sec">Save to Google Maps</h4>', unsafe_allow_html=True)
+    try:
+        seen = jobs.worker_seconds_since_seen()
+    except Exception as e:
+        st.caption(f"Queue unavailable: {e}")
+        return
+    if seen is not None and seen < 60:
+        st.caption("● Your Mac is online and ready.")
+    else:
+        ago = "never" if seen is None else f"{int(seen // 60)} min ago"
+        st.caption(f"○ Your Mac is offline (last seen {ago}). Jobs wait until it is back.")
+    title = st.text_input("Map title", f"{destination} · TripPilot", key="queue_title")
+    if st.button("Send to Google Maps via my Mac", use_container_width=True):
+        try:
+            st.session_state["queue_job"] = jobs.enqueue(title, destination, to_mymaps_csv(plan, destination))["id"]
+        except Exception as e:
+            st.error(f"Could not queue the job: {e}")
+
+    job_id = st.session_state.get("queue_job")
+    if job_id:
+        @st.fragment(run_every=5)
+        def live_status():
+            job = jobs.get_job(job_id)
+            if job:
+                _job_status(job)
+        live_status()
+
+
 def send_to_mymaps(plan: dict, destination: str) -> None:
     """Local-only: drive this Mac's signed-in Chrome to build the My Map (automation/mymaps_sync.py)."""
     title = st.text_input("My Maps title", f"{destination} · TripPilot", key="mymaps_title")
@@ -380,6 +427,8 @@ def render_result(result: dict, budget_limit: float, currency: str, destination:
                        file_name="trippilot_mymaps.csv", mime="text/csv")
     if os.getenv("TRIPPILOT_LOCAL_AUTOMATION") == "1":
         send_to_mymaps(plan, destination)
+    elif jobs.configured():
+        send_via_mac(plan, destination)
     with st.expander("How to add these places to Google Maps"):
         st.markdown(
             "1. Open **mymaps.google.com** → *Create a new map*\n"
@@ -423,6 +472,22 @@ if "result" in st.session_state:
     if st.session_state["result"]["mode"] != "live":
         st.caption("Editing needs a live plan.")
     else:
+        if voice.enabled():
+            def voice_edit(instruction: str) -> str:
+                st.session_state["chat"].append({"role": "user", "content": "🎙 " + instruction})
+                try:
+                    new = edit_plan(st.session_state["result"], instruction, st.session_state["destination"],
+                                    st.session_state["budget"])
+                    st.session_state["result"] = new
+                    st.session_state["plan_version"] = st.session_state.get("plan_version", 0) + 1
+                    reply = new["reply"]
+                except Exception as e:
+                    reply = f"I couldn't apply that change ({e}). The plan is unchanged."
+                st.session_state["chat"].append({"role": "assistant", "content": reply})
+                return reply
+
+            voice.render(st.session_state["result"]["plan"], voice_edit)
+            st.caption("Tap “Talk to TripPilot” (bottom right) to ask about the trip or change it by voice.")
         for msg in st.session_state["chat"]:
             avatar = str(ASSETS / "logo.png") if msg["role"] == "assistant" else ":material/person:"
             with st.chat_message(msg["role"], avatar=avatar):

@@ -19,7 +19,8 @@ so you always know which stops, prices and opening hours are backed by a source.
 | **Edit by hand** | Per-day table: start / end time, place, category, cost, note. Add or remove stops. A place you type yourself is marked unverified until the agent finds a source. |
 | **Map** | Every stop on an in-app map, coloured by category and numbered in visiting order, with each day's route. |
 | **PDF** | *Download plan · PDF* — an A4 itinerary with links, readable on any phone (Japanese font embedded). |
-| **Google Maps** | A Google Maps link on every stop, a CSV export for Google My Maps, and (on your own Mac) fully automatic My Maps creation. |
+| **Voice agent** | Talk to TripPilot (ElevenLabs). Ask about the trip or say what to change; the same Claude edit agent researches, updates the plan on screen, and the agent tells you what changed. |
+| **Save to Google Maps from your phone** | Tap *Send to Google Maps via my Mac*: the job goes to Supabase, your Mac builds the Google My Map in your signed-in Chrome, and the phone shows the result. The map appears in the Google Maps app under **Saved → Maps**. |
 | **Honest fallback** | If an API fails, a sample plan is shown with a clear **DEMO DATA** banner. |
 
 ## Quick start
@@ -39,8 +40,41 @@ streamlit run app.py
 | `TAVILY_API_KEY` | yes | Web search |
 | `GOOGLE_MAPS_API_KEY` | no | Better geocoding for the map (otherwise OpenStreetMap, ~1 stop/second) |
 | `CLAUDE_MODEL` | no | Override the model (default `claude-sonnet-5-5`) |
+| `ELEVENLABS_AGENT_ID` | for voice | The agent created by `automation/setup_voice_agent.py` |
+| `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | for phone → Mac | Job queue (Supabase → Project Settings → API Keys → secret key) |
+
+`ELEVENLABS_API_KEY` is only needed on your Mac, to create the agent.
 
 On Streamlit Cloud, Secrets must be TOML with quoted values: `TAVILY_API_KEY = "tvly-..."`.
+
+## Voice agent (ElevenLabs)
+
+```bash
+python automation/setup_voice_agent.py      # needs ELEVENLABS_API_KEY in .env; prints ELEVENLABS_AGENT_ID
+```
+
+Add `ELEVENLABS_AGENT_ID` to `.env` and Streamlit Secrets, and add your app's domain to the agent's
+**Security → Allowlist** in the ElevenLabs dashboard. A *Talk to TripPilot* button then appears once a
+plan exists. The agent gets the current itinerary as context; its `update_trip` client tool runs the
+Claude edit agent and returns what changed (up to 90 s).
+
+## Save to Google Maps from your phone
+
+```
+phone (Streamlit app) ──► Supabase table mymaps_jobs ──► worker on your Mac ──► Chrome → Google My Maps
+        ▲                                                       │
+        └──────────────── status + map link ◄───────────────────┘
+```
+
+1. Set `SUPABASE_URL` and `SUPABASE_SECRET_KEY` in `.env` (Mac) and in Streamlit Secrets.
+2. On the Mac, after the one-time login below:
+   ```bash
+   python automation/mymaps_worker.py --install   # starts at login, log in ~/.trippilot/worker.log
+   ```
+3. Keep the Mac awake and logged in (System Settings → Energy → prevent sleep, or `caffeinate -s`).
+
+The app shows whether your Mac is online. Jobs wait in the queue while it is offline; a job stuck for
+15 minutes is marked failed so you can resend.
 
 ## Google My Maps automation (your Mac only)
 
@@ -81,5 +115,7 @@ Tools: `mymaps_check_login`, `mymaps_login`, `send_csv_to_mymaps`, `send_plan_to
 | `editing.py` | Manual per-day edits (times, places, costs) |
 | `geo.py`, `map_view.py` | Geocoding and the pydeck map |
 | `pdf_export.py` | PDF itinerary |
-| `automation/` | Local My Maps automation and its MCP server |
+| `voice.py` | ElevenLabs widget bridge (client tool → Claude edit agent → spoken reply) |
+| `jobs.py` | Supabase job queue used by the app and the Mac worker |
+| `automation/` | My Maps automation, Mac worker, MCP server, voice-agent setup |
 | `assets/` | Logo and the embedded IPA Gothic font (IPA Font License in `assets/fonts/`) |
