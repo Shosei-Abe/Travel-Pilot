@@ -27,6 +27,37 @@ import os
 MYMAPS = os.getenv("TRIPPILOT_MYMAPS_URL", "https://www.google.com/maps/d/?hl=en")  # English UI keeps texts stable
 
 
+# English first; Japanese as a fallback in case Google ignores hl=en on a page.
+T = {
+    "create": r"create a new map|新しい地図を作成",
+    "untitled": r"untitled map|無題の地図",
+    "untitled_layer": r"untitled layer|無題のレイヤ",
+    "untitled_exact": r"^(untitled map|無題の地図)$",
+    "save": r"^(save|保存)$",
+    "import": r"^(import|インポート)$",
+    "browse": r"^\s*(browse|select a file from your device|select files from your device|参照|デバイスのファイルを選択)\s*$",
+    "upload_tab": r"^(upload|アップロード)$",
+    "columns": r"choose columns to position|placemarks|マーカーを配置|位置情報を示す列",
+    "continue": r"^(continue|続行)$",
+    "title_col": r"choose a column to title|title your markers|マーカーのタイトル|タイトルとして使用",
+    "finish": r"^(finish|完了)$",
+    "not_shown": r"\d+ ?(rows?|行).{0,20}(couldn.t|could not|表示できません)",
+    "uniform": r"^(uniform style|均一スタイル)$",
+    "group_by": r"group places by|グループ化",
+}
+
+
+GOOGLE = "google.com/maps/d" in MYMAPS
+CREATE_URL = os.getenv("TRIPPILOT_MYMAPS_CREATE_URL", "https://www.google.com/maps/d/create?hl=en" if GOOGLE else "")
+
+
+def _en(url: str) -> str:
+    """Same URL with the UI forced to English."""
+    if "hl=en" in url:
+        return url
+    return url + ("&" if "?" in url else "?") + "hl=en"
+
+
 class NotLoggedIn(RuntimeError):
     pass
 
@@ -54,7 +85,7 @@ def _logged_in(page) -> bool:
     page.wait_for_timeout(2500)
     if "accounts.google.com" in page.url:
         return False
-    return page.get_by_text(re.compile("create a new map", re.I)).count() > 0
+    return page.get_by_text(re.compile(T["create"], re.I)).count() > 0
 
 
 class Run:
@@ -86,6 +117,139 @@ def _click_text(scope, pattern: str, timeout: int = 15000):
     scope.get_by_text(re.compile(pattern, re.I)).first.click(timeout=timeout)
 
 
+def _click_visible(page, pattern: str, id_suffix: str | None = None, timeout: int = 20000) -> None:
+    """Click the first VISIBLE match. Google pages keep hidden copies of many controls, so `.first`
+    can land on one that never becomes clickable. Never clicks hidden controls."""
+    deadline = time.time() + timeout / 1000
+    while time.time() < deadline:
+        locs = ([page.locator(f"[id$='{id_suffix}']")] if id_suffix else []) + [page.get_by_text(re.compile(pattern, re.I))]
+        for loc in locs:
+            for i in range(loc.count()):
+                el = loc.nth(i)
+                targets = [el] + [el.locator("*").nth(j) for j in range(min(el.locator("*").count(), 5))]
+                for t in targets:
+                    if t.is_visible():
+                        t.click(timeout=5000)
+                        return
+        page.wait_for_timeout(500)
+    raise TimeoutError(f"No visible element matching {pattern!r}")
+
+
+def _any_visible(loc) -> bool:
+    return any(loc.nth(i).is_visible() for i in range(loc.count()))
+
+
+def _settle(page) -> None:
+    """Wait for a (new) tab to load and force the editor into English."""
+    page.wait_for_load_state("domcontentloaded")
+    for _ in range(20):  # a new tab starts at about:blank
+        if page.url.startswith("http"):
+            break
+        page.wait_for_timeout(500)
+    if GOOGLE and "/maps/d/" in page.url and "hl=en" not in page.url:
+        page.goto(_en(page.url), wait_until="domcontentloaded")
+
+
+def _is_new_map(page) -> bool:
+    """A brand-new map: editor URL, an empty 'Untitled layer' and a visible Import link.
+    An existing map with data hides its Import link, so this never matches one of your maps."""
+    if GOOGLE and "/edit" not in page.url:
+        return False
+    return (_any_visible(page.get_by_text(re.compile(T["untitled_layer"], re.I)))
+            and (_any_visible(page.locator("[id$='layerview-import-link']"))
+                 or _any_visible(page.get_by_text(re.compile(T["import"], re.I)))))
+
+
+NOTES: list[str] = []
+
+
+def _describe(page) -> str:
+    layer = _any_visible(page.get_by_text(re.compile(T["untitled_layer"], re.I)))
+    imp_id = _any_visible(page.locator("[id$='layerview-import-link']"))
+    imp_txt = _any_visible(page.get_by_text(re.compile(T["import"], re.I)))
+    return f"url={page.url[:90]} layer={layer} import_id={imp_id} import_text={imp_txt}"
+
+
+def _wait_new_map(page, seconds: int = 25) -> bool:
+    for _ in range(seconds * 2):
+        if _is_new_map(page):
+            return True
+        page.wait_for_timeout(500)
+    return False
+
+
+def _open_new_map(ctx, page):
+    """Open a brand-new, empty map. Raises if it can't prove the map is new, so existing maps are never touched."""
+    if CREATE_URL:
+        page.goto(CREATE_URL, wait_until="domcontentloaded")
+        _settle(page)
+        if _wait_new_map(page):
+            return page
+        NOTES.append("create-url: " + _describe(page))
+    page.goto(MYMAPS, wait_until="domcontentloaded")
+    page.wait_for_timeout(2000)
+    pattern = re.compile(T["create"], re.I)
+    tried = 0
+    for kind in ("button", "link", "text"):
+        loc = page.get_by_text(pattern) if kind == "text" else page.get_by_role(kind, name=pattern)
+        for i in range(loc.count()):
+            el = loc.nth(i)
+            if not el.is_visible():
+                continue
+            tried += 1
+            target = page
+            try:
+                with ctx.expect_page(timeout=8000) as new_tab:
+                    el.click(timeout=5000)
+                target = new_tab.value
+            except Exception:
+                pass  # opened in the same tab, or the click did nothing
+            _settle(target)
+            if _wait_new_map(target, seconds=25):
+                return target
+            NOTES.append(f"click {kind}: " + _describe(target))
+            if target is not page:
+                target.close()
+            page.goto(MYMAPS, wait_until="domcontentloaded")  # back home, try the next candidate
+            page.wait_for_timeout(1500)
+    raise RuntimeError(f"Could not open a new empty map ({tried} 'Create a new map' candidates tried). "
+                       "Stopped without changing anything. Seen: " + " | ".join(NOTES))
+
+
+def _upload_in_picker(page, path: str, timeout_s: int = 60) -> None:
+    """Google's file picker is an iframe that usually opens on a Drive tab: switch to Upload,
+    then either fill its file input or click Browse and answer the file chooser."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        for f in [f for f in page.frames if "picker" in (f.url or "")]:
+            try:
+                inp = f.locator("input[type=file]")
+                if inp.count():
+                    inp.first.set_input_files(path, timeout=10000)
+                    return
+                for loc in (f.get_by_role("button", name=re.compile(T["browse"], re.I)),
+                            f.get_by_text(re.compile(T["browse"], re.I))):
+                    for i in range(loc.count()):
+                        if loc.nth(i).is_visible():
+                            try:
+                                with page.expect_file_chooser(timeout=6000) as fc:
+                                    loc.nth(i).click()
+                                fc.value.set_files(path)
+                                return
+                            except Exception:
+                                continue  # not the real Browse button; keep looking
+                nav = f.get_by_text(re.compile(T["upload_tab"], re.I))  # left-menu item, not a tab
+                for i in range(nav.count()):
+                    if nav.nth(i).is_visible():
+                        nav.nth(i).click(timeout=3000)
+                        page.wait_for_timeout(1500)
+                        break
+            except Exception:
+                pass  # the picker is still loading or re-rendering; try again
+        page.wait_for_timeout(1000)
+    raise TimeoutError("Could not find the Upload tab / Browse button in Google's file picker")
+
+
 def _read_csv(path: Path) -> list[dict]:
     with open(path, newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
@@ -104,7 +268,7 @@ def login(timeout_s: int = 300) -> dict:
         deadline = time.time() + timeout_s
         while time.time() < deadline:
             page.wait_for_timeout(3000)
-            if "accounts.google.com" not in page.url and page.get_by_text(re.compile("create a new map", re.I)).count():
+            if "accounts.google.com" not in page.url and page.get_by_text(re.compile(T["create"], re.I)).count():
                 ctx.close()
                 return {"ok": True, "message": "Signed in. The session is saved for next time."}
             if "accounts.google.com" not in page.url and "google.com/maps/d" not in page.url:
@@ -143,60 +307,49 @@ def import_csv(csv_path: str, title: str, headless: bool = False, group_by: str 
         run = Run(page)
         try:
             with run.step("create new map"):
-                try:  # My Maps often opens the new map in a new tab
-                    with ctx.expect_page(timeout=8000) as new_tab:
-                        _click_text(page, r"create a new map")
-                    page = run.page = new_tab.value
-                except PWTimeout:
-                    pass
-                page.wait_for_load_state("domcontentloaded")
-                page.get_by_text(re.compile("untitled map", re.I)).first.wait_for(timeout=30000)
+                page = run.page = _open_new_map(ctx, page)
 
             with run.step("set map title", required=False):
-                _click_text(page, r"^untitled map$")
+                _click_visible(page, T["untitled_exact"], timeout=8000)
                 dialog = page.get_by_role("dialog")
                 dialog.locator("input").first.fill(title, timeout=8000)
-                dialog.get_by_role("button", name=re.compile("save", re.I)).click(timeout=8000)
+                dialog.get_by_role("button", name=re.compile(T["save"], re.I)).click(timeout=8000)
 
             with run.step("open import"):
-                _click_text(page, r"^import$")
+                page.keyboard.press("Escape")  # close the title dialog if it is still open
+                page.wait_for_timeout(1000)
+                _click_visible(page, T["import"], id_suffix="layerview-import-link")
+                page.wait_for_timeout(1500)
 
             with run.step("upload csv"):
-                picker = page.frame_locator("iframe[src*='picker']").first
-                file_input = picker.locator("input[type=file]").first
-                try:
-                    file_input.set_input_files(str(path), timeout=20000)
-                except Exception:
-                    with page.expect_file_chooser(timeout=15000) as fc:
-                        picker.get_by_role("button", name=re.compile("browse|select a file", re.I)).first.click()
-                    fc.value.set_files(str(path))
+                _upload_in_picker(page, str(path))
 
             with run.step("choose location column (Address)"):
-                page.get_by_text(re.compile("choose columns to position", re.I)).first.wait_for(timeout=60000)
+                page.get_by_text(re.compile(T["columns"], re.I)).first.wait_for(timeout=60000)
                 page.get_by_role("checkbox", name=re.compile(r"^address$", re.I)).first.check(timeout=10000)
-                page.get_by_role("button", name=re.compile(r"^continue$", re.I)).first.click(timeout=10000)
+                page.get_by_role("button", name=re.compile(T["continue"], re.I)).first.click(timeout=10000)
 
             with run.step("choose title column (Name)"):
-                page.get_by_text(re.compile("choose a column to title", re.I)).first.wait_for(timeout=30000)
+                page.get_by_text(re.compile(T["title_col"], re.I)).first.wait_for(timeout=30000)
                 page.get_by_role("radio", name=re.compile(r"^name$", re.I)).first.check(timeout=10000)
-                page.get_by_role("button", name=re.compile(r"^finish$", re.I)).first.click(timeout=10000)
+                page.get_by_role("button", name=re.compile(T["finish"], re.I)).first.click(timeout=10000)
 
             with run.step("wait for import"):
                 page.get_by_text(names[0], exact=True).first.wait_for(timeout=90000)
                 page.wait_for_timeout(2000)
 
             not_shown = 0
-            m = page.get_by_text(re.compile(r"\d+ rows? (couldn.t|could not) be shown", re.I))
+            m = page.get_by_text(re.compile(T["not_shown"], re.I))
             if m.count():
                 not_shown = int(re.search(r"\d+", m.first.inner_text()).group())
 
             with run.step(f"style by {group_by}", required=False):
-                _click_text(page, r"^uniform style$")
+                _click_visible(page, T["uniform"], timeout=10000)
                 page.wait_for_timeout(800)
-                popup = page.get_by_text(re.compile(r"group places by", re.I)).first
+                popup = page.get_by_text(re.compile(T["group_by"], re.I)).first
                 popup.wait_for(timeout=8000)
                 # the dropdown inside the popup shows the same label as the link; it is the later one
-                page.get_by_text(re.compile(r"^uniform style$", re.I)).last.click(timeout=8000)
+                page.get_by_text(re.compile(T["uniform"], re.I)).last.click(timeout=8000)
                 page.get_by_text(group_by, exact=True).last.click(timeout=8000)
                 page.wait_for_timeout(800)
                 page.keyboard.press("Escape")

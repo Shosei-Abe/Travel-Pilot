@@ -117,8 +117,83 @@ def attach_official_sources(plan: dict, sources: list[dict], destination: str, p
 
 # ---------- Verification ----------
 
+def _maybe_json(v):
+    """Models occasionally return a nested object as a JSON string; decode it if so."""
+    if isinstance(v, str) and v.strip()[:1] in "[{":
+        try:
+            return json.loads(v)
+        except json.JSONDecodeError:
+            return v
+    return v
+
+
+def _num(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return v
+    if isinstance(v, str):
+        digits = re.sub(r"[^0-9.]", "", v.replace(",", ""))
+        try:
+            return float(digits) if digits else None
+        except ValueError:
+            return None
+    return None
+
+
+def normalize_plan(plan) -> dict:
+    """Coerce whatever the model returned into the shape the app expects. Never raises."""
+    plan = _maybe_json(plan)
+    if not isinstance(plan, dict):
+        plan = {}
+    for key in ("days", "budget", "tips", "unverified_notes"):
+        plan[key] = _maybe_json(plan.get(key))
+
+    days = plan["days"] if isinstance(plan["days"], list) else []
+    clean_days = []
+    for i, d in enumerate(days, 1):
+        d = _maybe_json(d)
+        if not isinstance(d, dict):
+            continue
+        acts = _maybe_json(d.get("activities"))
+        acts = [a for a in (acts if isinstance(acts, list) else []) if isinstance(a, dict)]
+        for a in acts:
+            a["estimated_cost"] = _num(a.get("estimated_cost"))
+            dur = _num(a.get("duration_minutes"))
+            a["duration_minutes"] = int(dur) if dur else None
+            for k in ("time", "place", "description", "category"):
+                if a.get(k) is not None and not isinstance(a[k], str):
+                    a[k] = str(a[k])
+            a["place"] = a.get("place") or "Unnamed stop"
+        d["activities"] = acts
+        d["day"] = int(_num(d.get("day")) or i)
+        clean_days.append(d)
+    plan["days"] = clean_days
+
+    b = plan["budget"]
+    if isinstance(b, (int, float)) or (isinstance(b, str) and _num(b) is not None):
+        b = {"estimated_total": _num(b), "notes": b if isinstance(b, str) else ""}
+    if not isinstance(b, dict):
+        b = {"notes": str(b)} if b else {}
+    b["estimated_total"] = _num(b.get("estimated_total"))
+    br = _maybe_json(b.get("breakdown"))
+    b["breakdown"] = [x for x in (br if isinstance(br, list) else []) if isinstance(x, dict)]
+    for x in b["breakdown"]:
+        x["amount"] = _num(x.get("amount")) or 0
+    plan["budget"] = b
+
+    for key in ("tips", "unverified_notes"):
+        v = plan[key]
+        plan[key] = [str(x) for x in v] if isinstance(v, list) else ([v] if isinstance(v, str) and v else [])
+    for key in ("destination", "summary"):
+        if not isinstance(plan.get(key), str):
+            plan[key] = str(plan.get(key) or "")
+    return plan
+
+
 def verify_plan(plan: dict, results: list[dict], budget: float) -> dict:
     """Enforce grounding rules in code, not just in the prompt."""
+    plan = normalize_plan(plan)
     allowed = {r["url"] for r in results}
     stats = {"activities": 0, "grounded": 0, "removed_sources": 0, "unverified": 0, "official": 0}
 
@@ -145,7 +220,7 @@ def verify_plan(plan: dict, results: list[dict], budget: float) -> dict:
 
     b = plan.setdefault("budget", {})
     total = b.get("estimated_total")
-    if not isinstance(total, (int, float)):
+    if total is None:
         total = sum(
             a.get("estimated_cost") or 0
             for d in plan.get("days", [])
@@ -191,7 +266,7 @@ def plan_trip(
         progress("plan", f"Reasoning over sources with Claude ({MODEL})")
         prompt = build_user_prompt(destination, days, budget, currency,
                                    interests, preferences, results)
-        plan = generate_plan(prompt)
+        plan = normalize_plan(generate_plan(prompt))
     except Exception as e:
         warnings.append(f"Plan generation failed: {e}")
         return {"mode": "fallback", "plan": load_fallback(), "sources": results,
@@ -240,6 +315,7 @@ def edit_plan(result: dict, instruction: str, destination: str, budget: float,
                 tool_results.append({"type": "tool_result", "tool_use_id": block.id, "content": content})
 
         if new_plan:
+            new_plan = normalize_plan(new_plan)
             try:
                 attach_official_sources(new_plan, sources, destination, progress)
             except Exception:
