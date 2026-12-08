@@ -1,4 +1,18 @@
+# Secrets
 .env
-__pycache__/
-.venv/
+.env.*
+!.env.example
 .streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local editor / agent links (point into .venv, machine-specific)
+.agents/
+.claude/
+
+# macOS / scratch
+.DS_Store
+Untitled
